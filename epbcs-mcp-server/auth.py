@@ -115,7 +115,12 @@ class AuthenticatedClientFactory:
         return httpx.Client(
             base_url=self.base_url,
             auth=(user, password),
-            timeout=settings.request_timeout_seconds,
+            timeout=httpx.Timeout(
+                connect=settings.request_connect_timeout_seconds,
+                read=settings.request_timeout_seconds,
+                write=settings.request_timeout_seconds,
+                pool=settings.request_timeout_seconds,
+            ),
             verify=settings.verify_tls,
             headers={"Accept": "application/json"},
             follow_redirects=True,

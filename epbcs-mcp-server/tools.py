@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from epm_client import EpmClient, EpmApiError, JobTimeoutError
 from governance import GovernanceViolation, WriteRequest, validate_write_request, describe_policy
 from config import settings
+from logging_config import log_write_attempt, log_write_result
 import models
 
 logger = logging.getLogger("epbcs_mcp.tools")
@@ -463,6 +464,7 @@ def set_scenario_assumptions(
     discretionary_opex_change_pct: Optional[float] = None,
     user: Optional[str] = None,
     confirmed: bool = False,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Write approved scenario assumptions into EPBCS.
@@ -474,8 +476,26 @@ def set_scenario_assumptions(
       - confirmed=True: the Copilot agent must only pass this after the user
         has explicitly approved the exact proposal returned above. Only then
         is data written.
+
+    `user` and `session_id`, if supplied, are already stamped onto every
+    log line (app + audit) for this call by the `traced` decorator in
+    server.py -- see logging_config/tracing.py.
     """
     try:
+        log_write_attempt(
+            tool="set_scenario_assumptions",
+            user=user,
+            scenario=scenario,
+            version=version,
+            confirmed=confirmed,
+            detail={
+                "year": year,
+                "revenue_change_pct": revenue_change_pct,
+                "hiring_freeze_month": hiring_freeze_month,
+                "discretionary_opex_change_pct": discretionary_opex_change_pct,
+            },
+        )
+
         write_req = WriteRequest(scenario=scenario, version=version, year=year, user=user)
         validate_write_request(write_req)
 
@@ -539,10 +559,18 @@ def set_scenario_assumptions(
         }
         raw = _client.import_data_slice(plan_type="Plan1", request_body=grid_request)
         job_id = raw.get("jobId")
+        log_write_result(
+            tool="set_scenario_assumptions", user=user, scenario=scenario, version=version,
+            success=True, job_id=str(job_id) if job_id else None,
+        )
         return models.WriteConfirmationResult(
             scenario=scenario, version=version, written=True, job_id=str(job_id) if job_id else None, detail=raw
         ).model_dump()
     except Exception as exc:
+        log_write_result(
+            tool="set_scenario_assumptions", user=user, scenario=scenario, version=version,
+            success=False, error=str(exc),
+        )
         return _err(exc)
 
 
@@ -558,14 +586,27 @@ def run_business_rule(
     year: Optional[str] = None,
     user: Optional[str] = None,
     confirmed: bool = False,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute a named EPBCS business rule / Groovy rule (e.g. Run_Downside_Forecast)
     with runtime prompts. Governance is enforced on the scenario/version the
     rule will calculate into, when provided. Requires confirmed=True, which
     the Copilot agent only sets after explicit user approval.
+
+    `user` and `session_id`, if supplied, are already stamped onto every
+    log line for this call by the `traced` decorator in server.py.
     """
     try:
+        log_write_attempt(
+            tool="run_business_rule",
+            user=user,
+            scenario=scenario,
+            version=version,
+            confirmed=confirmed,
+            detail={"rule_name": rule_name, "runtime_prompts": runtime_prompts or {}},
+        )
+
         if scenario and version:
             validate_write_request(WriteRequest(scenario=scenario, version=version, year=year, user=user))
 
@@ -581,6 +622,10 @@ def run_business_rule(
 
         raw = _client.run_business_rule(rule_name, runtime_prompts)
         job_id = raw.get("jobId")
+        log_write_result(
+            tool="run_business_rule", user=user, scenario=scenario, version=version,
+            success=True, job_id=str(job_id) if job_id else None,
+        )
         return models.RunRuleResponse(
             rule_name=rule_name,
             job_id=str(job_id) if job_id else None,
@@ -588,6 +633,10 @@ def run_business_rule(
             detail=raw,
         ).model_dump()
     except Exception as exc:
+        log_write_result(
+            tool="run_business_rule", user=user, scenario=scenario, version=version,
+            success=False, error=str(exc),
+        )
         return _err(exc)
 
 
@@ -612,21 +661,37 @@ def get_job_status(job_id: str) -> Dict[str, Any]:
         return _err(exc)
 
 
-def wait_for_job_completion(job_id: str) -> Dict[str, Any]:
+def wait_for_job_completion(job_id: str, max_wait_seconds: Optional[int] = None) -> Dict[str, Any]:
     """
-    Convenience tool: blocks (with internal polling) until the job reaches a
-    terminal state, then returns the same shape as get_job_status. Prefer
-    this over manual polling loops from the Copilot agent.
+    Poll a job until it reaches a terminal state OR `max_wait_seconds`
+    elapses, whichever comes first (default: EPM_JOB_POLL_MAX_WAIT_PER_CALL_SECONDS,
+    90s) -- deliberately bounded well under typical gateway/reverse-proxy/MCP
+    client timeouts so a long-running business rule doesn't look like a
+    hung tool call.
+
+    If the job is still running when the bound is reached, this returns a
+    non-error, non-terminal result (is_terminal=False) with a message
+    telling the caller to call this tool again with the same job_id --
+    it does NOT raise. Never report success to the end user before
+    is_terminal AND is_success are both true.
     """
     try:
-        result = _client.wait_for_job(job_id)
+        result = _client.wait_for_job(job_id, max_wait_seconds=max_wait_seconds)
+        is_terminal = result.status in EpmClient.TERMINAL_SUCCESS | EpmClient.TERMINAL_FAILURE
         is_success = result.status in EpmClient.TERMINAL_SUCCESS
+        detail = dict(result.details)
+        if not is_terminal:
+            detail["message"] = (
+                f"Job {job_id} is still {result.status} after waiting. Call "
+                "wait_for_job_completion again with the same job_id to keep checking "
+                "-- do not report this as failed or as complete."
+            )
         return models.JobStatusResponse(
             job_id=result.job_id,
             status=result.status,
-            is_terminal=True,
+            is_terminal=is_terminal,
             is_success=is_success,
-            detail=result.details,
+            detail=detail,
         ).model_dump()
     except Exception as exc:
         return _err(exc)

@@ -29,7 +29,36 @@ Authentication (choose ONE strategy):
 
 Job polling:
     EPM_JOB_POLL_INTERVAL_SECONDS   default 5
-    EPM_JOB_POLL_TIMEOUT_SECONDS    default 900 (15 minutes)
+    EPM_JOB_POLL_TIMEOUT_SECONDS    default 900 (15 minutes) -- absolute ceiling if a
+                                     caller explicitly asks wait_for_job_completion to
+                                     wait that long via max_wait_seconds
+    EPM_JOB_POLL_MAX_WAIT_PER_CALL_SECONDS   default 90 -- how long a single
+                                     wait_for_job_completion tool call blocks before
+                                     returning control, even if the job isn't done yet.
+                                     Kept well under typical gateway/reverse-proxy/MCP
+                                     client timeouts (ngrok, APIM, Copilot Studio) so a
+                                     long-running business rule doesn't look like a
+                                     hung/timed-out tool call -- the tool instead returns
+                                     a "still processing" result and the caller polls
+                                     again with the same job_id.
+
+HTTP timeouts (see epm_client.py):
+    EPM_HTTP_TIMEOUT_SECONDS        default 60  -- read/write timeout for ordinary
+                                     metadata/data calls (GETs, data slice import/export)
+    EPM_HTTP_CONNECT_TIMEOUT_SECONDS default 10 -- separate, shorter connect timeout
+    EPM_JOB_SUBMIT_TIMEOUT_SECONDS  default 120 -- read timeout specifically for
+                                     submitting a business rule/ruleset job (POST /jobs).
+                                     Oracle validates/compiles the rule before returning
+                                     a jobId, which can take longer than a plain metadata
+                                     GET -- this was the main cause of run_business_rule
+                                     timing out under the old single 60s timeout.
+    EPM_HTTP_MAX_RETRIES            default 2   -- retries ONLY for idempotent GET
+                                     requests on timeout/connection error, with backoff.
+                                     Never applied to POST/write calls (import_data_slice,
+                                     run_business_rule, run_ruleset) -- retrying a POST
+                                     whose response we never saw risks double-submitting
+                                     a write or re-running a business rule.
+    EPM_HTTP_RETRY_BACKOFF_SECONDS  default 2   -- base backoff between GET retries
 
 Governance:
     EPM_WRITABLE_SCENARIOS     comma-separated list, default "Downside,Upside,WhatIf"
@@ -37,6 +66,20 @@ Governance:
     EPM_PROTECTED_SCENARIOS    comma-separated list, default "Actual"
     EPM_PROTECTED_VERSIONS     comma-separated list, default "Final,Approved"
     EPM_LOCKED_PERIODS         comma-separated list of locked period names (optional)
+
+Logging -- one file, logs/epbcs_mcp.log by default (see logging_config/
+package for the implementation). Every tool call, every Oracle transaction,
+and every write-governance decision lands in this same file, each tagged
+with its own logger name (epbcs_mcp.calls / .transactions / .audit / ...)
+and an event prefix (CALL_*, TXN_*, WRITE_*) so they're easy to grep out
+individually, plus a shared trace_id/session_id to correlate everything
+that happened during one call or one user session:
+    EPM_LOG_LEVEL           DEBUG | INFO | WARNING | ERROR      (default: INFO)
+    EPM_LOG_DIR             Directory for the log file          (default: ./logs)
+    EPM_LOG_FILE            Log file name                       (default: epbcs_mcp.log)
+    EPM_LOG_MAX_BYTES       Max size before rotation             (default: 5_000_000)
+    EPM_LOG_BACKUP_COUNT    Number of rotated files to keep      (default: 5)
+    EPM_LOG_TO_CONSOLE      "true" | "false"                     (default: true)
 """
 
 from __future__ import annotations
@@ -114,6 +157,9 @@ class Settings:
 
     job_poll_interval_seconds: int = field(default_factory=lambda: int(_env("EPM_JOB_POLL_INTERVAL_SECONDS", "5")))
     job_poll_timeout_seconds: int = field(default_factory=lambda: int(_env("EPM_JOB_POLL_TIMEOUT_SECONDS", "900")))
+    job_poll_max_wait_per_call_seconds: int = field(
+        default_factory=lambda: int(_env("EPM_JOB_POLL_MAX_WAIT_PER_CALL_SECONDS", "90"))
+    )
 
     writable_scenarios: List[str] = field(
         default_factory=lambda: _split_csv(_env("EPM_WRITABLE_SCENARIOS", "Downside,Upside,WhatIf"))
@@ -144,6 +190,16 @@ class Settings:
     year_dimension_name: str = field(default_factory=lambda: _env("EPM_YEAR_DIMENSION_NAME", "Years"))
 
     request_timeout_seconds: int = field(default_factory=lambda: int(_env("EPM_HTTP_TIMEOUT_SECONDS", "60")))
+    request_connect_timeout_seconds: int = field(
+        default_factory=lambda: int(_env("EPM_HTTP_CONNECT_TIMEOUT_SECONDS", "10"))
+    )
+    job_submit_timeout_seconds: int = field(
+        default_factory=lambda: int(_env("EPM_JOB_SUBMIT_TIMEOUT_SECONDS", "120"))
+    )
+    http_max_retries: int = field(default_factory=lambda: int(_env("EPM_HTTP_MAX_RETRIES", "2")))
+    http_retry_backoff_seconds: float = field(
+        default_factory=lambda: float(_env("EPM_HTTP_RETRY_BACKOFF_SECONDS", "2"))
+    )
     verify_tls: bool = field(default_factory=lambda: _env("EPM_VERIFY_TLS", "true").lower() != "false")
 
     def uses_key_vault(self) -> bool:

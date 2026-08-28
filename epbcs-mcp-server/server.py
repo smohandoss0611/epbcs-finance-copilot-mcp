@@ -21,14 +21,18 @@ from __future__ import annotations
 import argparse
 import logging
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
-import tools  # noqa: F401  (importing tools -> epm_client -> auth -> config triggers .env loading)
+from logging_config import configure_logging
+from logging_config.tracing import traced
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
+# Configure logging (console + rotating file under logs/) before importing
+# tools -> epm_client -> auth -> config, so their .env loading and any
+# start-up warnings are captured too.
+configure_logging()
+
+import tools  # noqa: F401,E402  (importing tools -> epm_client -> auth -> config triggers .env loading)
+
 logger = logging.getLogger("epbcs_mcp.server")
 
 mcp = FastMCP(
@@ -48,48 +52,70 @@ mcp = FastMCP(
 # ---- Phase 1: Read Only -------------------------------------------------
 
 @mcp.tool()
-def get_application_summary() -> dict:
+@traced
+def get_application_summary(user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """Get the EPBCS application name, available plan types (cubes), and basic metadata."""
     return tools.get_application_summary()
 
 
 @mcp.tool()
-def get_plan_types() -> dict:
+@traced
+def get_plan_types(user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """List the plan types (cubes) available in the EPBCS application."""
     return tools.get_plan_types()
 
 
 @mcp.tool()
-def get_dimensions(plan_type: str) -> dict:
+@traced
+def get_dimensions(plan_type: str, user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """List dimensions available for a given plan type (cube), e.g. 'Plan1'."""
     return tools.get_dimensions(plan_type)
 
 
 @mcp.tool()
-def get_dimension_hierarchy(plan_type: str, dimension: str, max_members: int = 200) -> dict:
+@traced
+def get_dimension_hierarchy(
+    plan_type: str,
+    dimension: str,
+    max_members: int = 200,
+    user: str | None = None,
+    session_id: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
     """Get the member hierarchy for a dimension (e.g. 'Account', 'Entity') within a plan type. Result is capped at max_members (default 200) to stay within message size limits -- narrow with get_members(parent=...) for large dimensions."""
     return tools.get_dimension_hierarchy(plan_type, dimension, max_members=max_members)
 
 
 @mcp.tool()
-def get_members(dimension: str, parent: str | None = None, max_members: int = 200) -> dict:
+@traced
+def get_members(
+    dimension: str,
+    parent: str | None = None,
+    max_members: int = 200,
+    user: str | None = None,
+    session_id: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
     """List members of a dimension, optionally scoped under a parent member, for validation and lookups. Result is capped at max_members (default 200); always pass parent when possible for large dimensions."""
     return tools.get_members(dimension, parent, max_members=max_members)
 
 
 @mcp.tool()
-def get_member(dimension: str, member: str) -> dict:
+@traced
+def get_member(dimension: str, member: str, user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """Get a single member's record (aliases, parent, children, level, storage type) -- useful to confirm an exact member name before using it in a query."""
     return tools.get_member(dimension, member)
 
 
 @mcp.tool()
-def validate_member(dimension: str, member: str) -> dict:
+@traced
+def validate_member(dimension: str, member: str, user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """Check whether a member exists in a dimension before using it in a query or write operation."""
     return tools.validate_member(dimension, member)
 
 
 @mcp.tool()
+@traced
 def query_finance_data(
     plan_type: str,
     scenario: str,
@@ -105,6 +131,9 @@ def query_finance_data(
     product: str | None = None,
     project: str | None = None,
     site: str | None = None,
+    user: str | None = None,
+    session_id: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Query authoritative EPBCS financial data for a specific Scenario/Version/Year/Account/... intersection. Use `dimensions` (a dict of REAL dimension name -> member value, e.g. {"Business Unit": "GM_Plan", "Region": "NA"}) for any dimension beyond Account/Period/Scenario/Version/Year -- check get_dimensions() for this application's actual dimension names, since they vary by app (e.g. this app has no Entity/Department/Project/Site dimensions). Oracle requires every cube dimension to be represented in the query; by default (auto_fill_dimensions=True) any dimension you don't specify is filled in with its own aggregate/total root member automatically."""
     return tools.query_finance_data(
@@ -126,7 +155,8 @@ def query_finance_data(
 
 
 @mcp.tool()
-def get_form_data(form_name: str) -> dict:
+@traced
+def get_form_data(form_name: str, user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """Retrieve current data for a named EPBCS form."""
     return tools.get_form_data(form_name)
 
@@ -134,6 +164,7 @@ def get_form_data(form_name: str) -> dict:
 # ---- Phase 2: Finance Intelligence --------------------------------------
 
 @mcp.tool()
+@traced
 def compare_scenarios(
     base_scenario: str,
     comparison_scenario: str,
@@ -141,6 +172,9 @@ def compare_scenarios(
     account: str,
     plan_type: str = "Plan1",
     version: str = "Working",
+    user: str | None = None,
+    session_id: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """Compare a base scenario (e.g. Base Forecast) to another scenario (e.g. Downside) for a year/account."""
     return tools.compare_scenarios(
@@ -156,6 +190,7 @@ def compare_scenarios(
 # ---- Phase 3: Controlled Write -------------------------------------------
 
 @mcp.tool()
+@traced
 def set_scenario_assumptions(
     scenario: str,
     version: str,
@@ -165,12 +200,21 @@ def set_scenario_assumptions(
     discretionary_opex_change_pct: float | None = None,
     user: str | None = None,
     confirmed: bool = False,
+    session_id: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """
     Propose (confirmed=false) or write (confirmed=true, only after explicit user
     approval) scenario assumptions into an approved Scenario/Version intersection
     such as Downside/Working. Never writes to protected data (Actual, Approved
     Budget/Forecast, Final versions).
+
+    Pass `user` (the calling end-user's identity -- e.g. their Entra ID UPN,
+    resolved and verified upstream by Copilot Studio / your APIM auth layer,
+    NOT by this server) and `session_id` (any stable identifier for their
+    conversation) so this call's audit-log entry can be correlated with the
+    rest of that session's tool calls -- the MCP transport's own session id
+    isn't visible to tools, so this is the supported way to group them.
     """
     return tools.set_scenario_assumptions(
         scenario=scenario,
@@ -181,12 +225,14 @@ def set_scenario_assumptions(
         discretionary_opex_change_pct=discretionary_opex_change_pct,
         user=user,
         confirmed=confirmed,
+        session_id=session_id,
     )
 
 
 # ---- Phase 4: Agentic Execution ------------------------------------------
 
 @mcp.tool()
+@traced
 def run_business_rule(
     rule_name: str,
     runtime_prompts: dict | None = None,
@@ -195,12 +241,17 @@ def run_business_rule(
     year: str | None = None,
     user: str | None = None,
     confirmed: bool = False,
+    session_id: str | None = None,
+    ctx: Context | None = None,
 ) -> dict:
     """
     Propose (confirmed=false) or execute (confirmed=true, only after explicit user
     approval) a named EPBCS business rule / Groovy rule with runtime prompts
     (e.g. Run_Downside_Forecast with Scenario/RevenueChange/HiringFreezeMonth/OpexChange).
     Returns a jobId on execution -- follow up with get_job_status or wait_for_job_completion.
+
+    Pass `user` and `session_id` to correlate this call with the calling
+    user's identity and session in the audit log (see set_scenario_assumptions).
     """
     return tools.run_business_rule(
         rule_name=rule_name,
@@ -210,23 +261,33 @@ def run_business_rule(
         year=year,
         user=user,
         confirmed=confirmed,
+        session_id=session_id,
     )
 
 
 @mcp.tool()
-def get_job_status(job_id: str) -> dict:
+@traced
+def get_job_status(job_id: str, user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """Check the status of an asynchronous EPBCS job. Never report success before status is COMPLETED."""
     return tools.get_job_status(job_id)
 
 
 @mcp.tool()
-def wait_for_job_completion(job_id: str) -> dict:
-    """Poll an EPBCS job until it reaches a terminal state (COMPLETED/ERROR/FAILED/CANCELLED) and return the result."""
-    return tools.wait_for_job_completion(job_id)
+@traced
+def wait_for_job_completion(
+    job_id: str,
+    max_wait_seconds: int | None = None,
+    user: str | None = None,
+    session_id: str | None = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Poll an EPBCS job, returning as soon as it reaches a terminal state (COMPLETED/ERROR/FAILED/CANCELLED) OR max_wait_seconds elapses (default ~90s), whichever comes first. If still running when the bound is hit, returns a non-error result with is_terminal=false -- call this again with the same job_id rather than treating that as failure or success."""
+    return tools.wait_for_job_completion(job_id, max_wait_seconds=max_wait_seconds)
 
 
 @mcp.tool()
-def get_write_governance_policy() -> dict:
+@traced
+def get_write_governance_policy(user: str | None = None, session_id: str | None = None, ctx: Context | None = None) -> dict:
     """Return the current write governance policy: which Scenario/Version intersections are writable vs protected."""
     return tools.get_write_governance_policy()
 

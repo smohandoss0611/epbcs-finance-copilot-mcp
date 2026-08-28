@@ -1,0 +1,17 @@
+# Logging (see logging_config/) -- generated at runtime, never committed
+logs/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
